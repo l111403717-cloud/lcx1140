@@ -55,15 +55,59 @@ def stamp():
     return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
-def coverage_signal(path, text):
+def test_counts(output):
+    """只采信末尾可识别的原生摘要。普通脚本仍按原命令契约判断。"""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", output[-8192:].decode("utf-8", "replace")).replace("\r\n", "\n").rstrip()
+    match = re.search(r"^Ran (\d+) tests? in [\d.]+s\n\nOK(?: \(skipped=(\d+)\))?\Z", text, re.M)
+    if match:
+        return dict(runner="unittest", total=int(match[1]), skipped=int(match[2] or 0))
+    match = re.search(r"^(?:=+ )?(?:(\d+) passed, )?(\d+) skipped(?:, \d+ deselected)?(?:, \d+ warnings?)?"
+                      r" in [\d.]+s(?: \([\d:]+\))?(?: =+)?\Z", text, re.M)
+    if match:
+        skipped = int(match[2])
+        return dict(runner="pytest", total=int(match[1] or 0) + skipped, skipped=skipped)
+    # node --test 的默认输出和 TAP 报告。
+    match = re.search(r"^([#ℹ]) tests (\d+)\n\1 suites \d+\n\1 pass \d+\n\1 fail 0\n"
+                      r"\1 cancelled 0\n\1 skipped (\d+)\n\1 todo (\d+)\n\1 duration_ms [\d.]+\Z", text, re.M)
+    if match:
+        return dict(runner="node", total=int(match[2]), skipped=int(match[3]), todo=int(match[4]))
+
+
+def file_patches(raw):
+    """从同一次 Git 输出取原始路径和补丁，避免从带引号的文件标题猜路径。"""
+    if not raw:
+        return
+    names, sep, body = raw.partition(b"\0\0")
+    rows = names.split(b"\0")
+    patches = re.split(br"(?m)^diff --git ", body)[1:]
+    if not sep or len(rows) != len(patches):
+        raise Incomplete("Git 路径与补丁无法对应，需核查本次改动")
+    for row, patch in zip(rows, patches):
+        yield os.fsdecode(row.split(b"\t", 2)[-1]), patch.decode("utf-8", "replace")
+
+
+def coverage_signal(path, patch=None):
+    if patch is not None:
+        if not re.search(r"^\+(?!\+\+ ).*(?:" + BYPASS + ")", patch, re.M):
+            return False
+        if path.suffix != ".py" or path.is_symlink() or not path.is_file():
+            return True
+    text = path.read_text(encoding="utf-8", errors="replace")
     if path.suffix == ".py":
         try:
             tokens = tokenize.generate_tokens(io.StringIO(text).readline)
-            # Python 夹具中的示例字符串不是实际跳过测试；真实忽略指令仍保留。
-            text = tokenize.untokenize(t._replace(string="" if t.type == tokenize.STRING else t.string)
-                                      for t in tokens)
+            # 在完整源码里识别跨行字符串，保留行号和实际忽略指令。
+            text = tokenize.untokenize(t._replace(string=re.sub(r"[^\n]", " ", t.string))
+                                       if t.type == tokenize.STRING else t for t in tokens)
         except (tokenize.TokenError, IndentationError):
             pass
+    if patch is not None:
+        lines = text.split("\n")
+        for start, count in re.findall(r"^@@ -[\d,]+ \+(\d+)(?:,(\d+))? @@", patch, re.M):
+            first = int(start) - 1
+            if re.search(BYPASS, "\n".join(lines[first:first + int(count or 1)])):
+                return True
+        return False
     return re.search(BYPASS, text)
 
 
@@ -258,9 +302,17 @@ class Harness:
                     status, rc = "TIMEOUT", 124
             except OSError as exc:
                 output.write(str(exc).encode("utf-8"))
-        return dict(c, status=status, exit_code=rc, started_at=started, finished_at=stamp(),
-                    seconds=round(time.monotonic() - begin, 3), log=str(log),
-                    output_sha256=digest(log.read_bytes()))
+        raw = log.read_bytes()
+        result = dict(c, status=status, exit_code=rc, started_at=started, finished_at=stamp(),
+                      seconds=round(time.monotonic() - begin, 3), log=str(log),
+                      output_sha256=digest(raw))
+        if status == "PASS" and c["kind"] == "test":
+            counts = test_counts(raw)
+            if counts:
+                result["test_counts"] = counts
+                if counts["total"] == 0 or counts["total"] == counts["skipped"] + counts.get("todo", 0):
+                    result["status"] = "INCOMPLETE"
+        return result
 
     def locked_files(self):
         files = [p for p in self.root.iterdir() if p.is_file() and any(fnmatch.fnmatch(p.name, g) for g in LOCK_GLOBS)]
@@ -287,14 +339,17 @@ class Harness:
             notes.append(f"{status}: 缺少可比较的提交基线，不能判断没有回归")
         if status != "NO_GIT":
             if base:
-                diff = self.git("diff", "--relative", "--no-ext-diff", "--no-textconv", "--no-renames", "-U0", base, "--", ".", ":(exclude,glob)**/*.md").stdout.decode("utf-8", "replace")
+                diff = self.git("diff", "--relative", "--no-ext-diff", "--no-textconv", "--no-renames",
+                                "--no-color", "--numstat", "-z", "--patch", "-U0", base, "--", ".",
+                                ":(exclude,glob)**/*.md").stdout
                 changed.update(os.fsdecode(n) for n in self.git("diff", "--relative", "--no-ext-diff", "--name-only", "-z", base, "--", ".").stdout.split(b"\0") if n)
-                if re.search(r"^-.*(?:assert|expect|test\(|it\()", diff, re.M):
+                if re.search(br"^-.*(?:assert|expect|test\(|it\()", diff, re.M):
                     notes.append("REVIEW: 断言/测试有修改，需核对真实需求、理由与覆盖；不自动判为作弊")
-                if re.search(r"^\+[^+].*(?:" + BYPASS + ")", diff, re.M):
-                    notes.append("REVIEW: 存在可能影响覆盖的新增语句，需结合上下文审查")
-                    if result == "PASS":
-                        result = "REVIEW"
+                for name, patch in file_patches(diff):
+                    if coverage_signal(self.root / name, patch):
+                        notes.append(f"REVIEW: {name} 存在可能影响覆盖的新增语句，需结合上下文审查")
+                        if result == "PASS":
+                            result = "REVIEW"
             args = ("--cached", "--others") if not head else ("--others",)
             new_files = {os.fsdecode(n) for n in self.git("ls-files", "-z", *args, "--exclude-standard", "--", ".").stdout.split(b"\0") if n}
             changed.update(new_files)
@@ -307,8 +362,7 @@ class Harness:
                 continue
             path = self.root / name
             if path.is_file() and not path.is_symlink() and path.suffix in (".py", ".js", ".ts", ".tsx", ".sh"):
-                text = path.read_text(encoding="utf-8", errors="replace")
-                if coverage_signal(path, text):
+                if coverage_signal(path):
                     notes.append(f"REVIEW: {name} 含覆盖控制语句，检查是否为合理用法")
                     if result == "PASS":
                         result = "REVIEW"
@@ -346,6 +400,8 @@ class Harness:
             selected = commands[:1] if quick else commands
             for i, c in enumerate(selected):
                 result = self.execute(c, run_dir / f"{i + 1}.log")
+                if result["status"] == "INCOMPLETE":
+                    notes.append(f"{c['name']} 未发现有效执行的测试，请核对用例发现范围、跳过条件和待办用例")
                 key = digest(json.dumps(c, sort_keys=True).encode())
                 old = previous.get(key)
                 result["previous_failure"] = bool(old and old["status"] == "FAIL")
@@ -395,7 +451,8 @@ class Harness:
         lines = [f"ROOT {self.root}"]
         for r in results:
             prior = " previous_failure=true（历史失败不代表没有新增问题）" if r["previous_failure"] else ""
-            lines.append(f"{r['status']} {r['name']} exit={r['exit_code']}{prior}\n  cwd={r['cwd']} argv={shlex.join(r['argv'])}\n  log={r['log']}")
+            detail = "".join(f" {key}={value}" for key, value in r.get("test_counts", {}).items())
+            lines.append(f"{r['status']} {r['name']} exit={r['exit_code']}{prior}{detail}\n  cwd={r['cwd']} argv={shlex.join(r['argv'])}\n  log={r['log']}")
         if not commands:
             lines.append("NO_COMMANDS 未执行功能测试；可在 .harness/verify.json 登记项目检查")
         lines += [f"NOT_RUN {c['name']}（quick 未选中或执行中断）" for c in not_run]

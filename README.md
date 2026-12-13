@@ -10,6 +10,8 @@
 
 不要求每次输出判级、生成 PLAN 或写交接。保留范围保护、未提交修改保护、真实验证和禁止削弱测试的约束；默认简报改动、检查/退出码和未验证项，重要告警如实说明，日志按需展开。修改仓库模板不会自动更新另一台电脑已注入的全局提示词。
 
+涉及新能力选型、共享规则、业务数据写入、权限边界、外部操作、资源密集任务或跨模块风险时，按[工程审查与反例验证](skill/harness-architect/references/engineering.md)选择相关场景。先查已有实现和受影响入口，再验证容易漏掉的情况。审查不会自动开启持久计划或全量回归。纯文案和样式小改保留轻量路径。
+
 ## 项目验证命令
 
 在项目根目录创建 `.harness/verify.json`：
@@ -58,9 +60,11 @@ bash /path/to/harness/bin/hx verify --quick
 | `AUDIT_ONLY` | 2 | 没有命令，仅完成范围审计；功能 `NOT_RUN` |
 | `CHECKS_ONLY` | 2 | 已跑检查均通过，但没有功能测试 |
 | `PARTIAL` | 2 | quick 只完成部分登记/探测计划 |
-| `INCOMPLETE` | 2 | 无 Git/HEAD、Git 命令异常、配置错误、命令不可运行、超时、审计待核查或输入发生变化 |
+| `INCOMPLETE` | 2 | 无 Git/HEAD、Git 命令异常、配置错误、命令不可运行、超时、识别出空跑或全部跳过、审计待核查或输入发生变化 |
 
 每次都独立输出 `COVERAGE ... functional=...` 与 `AUDIT ...`。例如无 Git 项目里的行为测试可以为 `functional=PASS`，但总体仍为 `INCOMPLETE`，因为缺少提交基线。`PASS` 只覆盖声明的检查，不代表完整产品验收或不存在缺陷。
+
+`executed/planned` 统计命令数。成功的 `test` 命令若在日志末尾给出可识别的 unittest、pytest（含跳过统计）或 Node 内置测试摘要，会在命令记录中附带 `test_counts`。识别出零用例、入选用例全部跳过或只剩跳过与待办用例时保留原退出码 0，命令状态和功能覆盖报 `INCOMPLETE`，总体退出 2。有真实失败仍优先报 `FAIL`。部分跳过不会自动判失败，需核查是否遗漏关键行为。多套件建议分别登记，混合日志只检查末尾，无法识别的摘要仍按原命令契约判断。
 
 命令的实际失败退出码保存在 JSON 和日志摘要中；超时是 `TIMEOUT / 124`，不可执行是 `NOT_RUN / 126或127`。`hx baseline` 记录改前各命令结果，并采用同样的总体退出码；后续只标注 `previous_failure`，不按错误数量或相同输出豁免，不声称没有新增问题。
 
@@ -71,6 +75,7 @@ bash /path/to/harness/bin/hx verify --quick
 - `hx audit` 围绕当前项目的路径执行 Git 命令；包含已暂存、未暂存和未跟踪文件。无 Git、无有效 HEAD 或任何 Git 子命令失败均明确报不完整，文件数未知时为 `unknown`。无提交基线仍可运行登记的检查。
 - 默认以 HEAD 为比较基线。`hx lock` 显式记录基线提交及验证配置摘要，`hx lock --refresh` 更新配置摘要，复用原基线；不写共享 `refs/harness/base`，也不改动工作区或创建 stash。已有脏改动保留在审计范围。锁是可审查的流程约束，不是文件系统权限隔离。
 - 正常断言维护输出审查提示；需核对真实需求和理由。疑似跳过测试或压制检查的新增语句标为 `AUDIT REVIEW / 2`，总体为 `INCOMPLETE`；不能仅靠自动文本匹配认定作弊或合理变更。这不禁止已授权开发，但不能把待核查告警隐去后宣称全部通过。
+- Python 文件在未跟踪和已跟踪状态都结合完整源码排除普通字符串里的示例。已有文件只核对本次新增或修改的行，真正的跳过操作和忽略检查指令仍需审查。
 - 默认状态位于用户的 `.harness-locks`。可设置 **`HX_STATE_HOME`** 为独立目录；回归测试全部使用临时目录，不改变 HOME、全局 Git 配置或真实锁。
 - 每轮日志和 `result.json` 位于独立的 `run-*` 目录，`last-verify.json`/`.txt` 指向最新结果；失败日志不被后续重跑覆盖。
 - 指纹包括项目根、HEAD、Git 跟踪及未忽略的新文件内容、验证配置、`.harness/` 内的辅助检查、执行器内容和相关运行环境。无 Git 时按项目目录取内容指纹。源码、测试、命令、配置或新提交变化后旧证据失效；日志缺失/变化也不能复用。
@@ -102,7 +107,7 @@ Windows 测试会优先使用现有 Git 安装的 Bash；也可用 `HX_TEST_BASH
 
 本仓库在 `.harness/verify.json` 中按“语法检查 → 完整回归”登记命令：
 
-- `hx verify --quick` 只检查 `bin/hx`、`install.sh` 的 Shell 语法，以及执行器和回归测试的 Python 语法；命令超时为 10 秒。正常输出 `PARTIAL / 2`、`executed=1/2`、`functional=NOT_RUN`，不执行那 35 项功能回归。
+- `hx verify --quick` 只检查 `bin/hx`、`install.sh` 的 Shell 语法，以及执行器和回归测试的 Python 语法；命令超时为 10 秒。正常输出 `PARTIAL / 2`、`executed=1/2`、`functional=NOT_RUN`，不执行功能回归。
 - `hx verify` 运行语法检查及完整回归；用于执行器/验证契约变更或明确需要完整验收时。回归采用 unittest 的简洁输出，失败详情仍保存在日志。
 
 以上顺序仅是 Harness 本仓库的配置；其他项目按自己的验证命令选择相关检查。复核时将 `HX_STATE_HOME` 设到 `.harness/runs/review-state` 或系统临时目录即可隔离真实用户状态；无需创建 PLAN、地图或安装任何全局集成。

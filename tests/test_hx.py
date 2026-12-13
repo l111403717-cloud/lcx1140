@@ -110,6 +110,73 @@ class HxIntegration(unittest.TestCase):
         self.assertEqual(self.record()["functional"], "FAIL")
         self.assertEqual(self.record()["commands"][0]["exit_code"], 1)
 
+    def test_skipped_unittest_suite_cannot_supply_behavioral_evidence(self):
+        suite = dict(name="shipping", kind="test", argv=[PYTHON, "-m", "unittest", "discover", "-s", "tests", "-q"])
+        self.register(suite, self.check_command())
+        self.write("tests/test_rates.py", """import unittest
+from pathlib import Path
+
+class Shipping(unittest.TestCase):
+    @unittest.skipUnless(Path('rates.txt').exists(), 'no rates')
+    def test_rate(self):
+        self.assertEqual(Path('rates.txt').read_text(), '8')
+""")
+        self.init()
+        for args in [("verify",), ("verify", "--quick")]:
+            p = self.hx(*args, expected=2)
+            data = self.record()
+            self.assertEqual((data["status"], data["functional"]), ("INCOMPLETE", "INCOMPLETE"))
+            self.assertEqual(data["commands"][0]["exit_code"], 0)
+            self.assertIn("skipped=1", p.stdout)
+        self.write("tests/test_active.py", """import unittest
+from pathlib import Path
+
+class Active(unittest.TestCase):
+    def test_page(self):
+        self.assertIn('ok', Path('index.html').read_text())
+""")
+        self.hx("verify", expected=0)
+        self.assertEqual(self.record()["commands"][0]["test_counts"]["skipped"], 1)
+        self.write("rates.txt", "0")
+        self.hx("verify", expected=1)
+        self.assertEqual(self.record()["functional"], "FAIL")
+        self.write("rates.txt", "8")
+        self.hx("verify", expected=0)
+
+    def test_only_a_recognized_test_summary_can_reduce_coverage(self):
+        # 保存原生工具输出的形状，覆盖无 pytest 依赖的机器。
+        samples = [
+            ("s   [100%]\n1 skipped in 0.00s", "test", 2),
+            ("=== 2 skipped, 1 warning in 0.03s ===", "test", 2),
+            ("1 skipped, 1 deselected in 0.00s", "test", 2),
+            ("1 passed, 1 skipped in 0.01s", "test", 0),
+            ("Ran 0 tests in 0.000s\n\nOK", "test", 2),
+            ("1 skipped in 0.00s\ncustom assertions passed", "test", 0),
+            ("saved 2 skipped in 0.08s", "test", 0),
+            ("Ran 1 test in 0.001s\n\nOK (skipped=1)", "check", 0),
+        ]
+        self.init()
+        for summary, kind, rc in samples:
+            with self.subTest(summary=summary, kind=kind):
+                self.register(dict(name="report", kind=kind, argv=[PYTHON, "-c", "print(" + repr(summary) + ")"]),
+                              self.check_command())
+                self.hx("verify", expected=rc)
+
+    @unittest.skipUnless(shutil.which("node"), "现有 Node 不可用，不安装依赖")
+    def test_node_skipped_suite_and_real_failure_take_precedence(self):
+        self.write("billing.test.js", "require('node:test')('billing', {skip:true}, () => {});\n")
+        cmd = dict(name="billing", kind="test", argv=["node", "--test", "billing.test.js"])
+        self.register(cmd, self.check_command())
+        self.init()
+        self.hx("verify", expected=2)
+        self.assertEqual(self.record()["functional"], "INCOMPLETE")
+        self.write("billing.test.js", "const t = require('node:test'); t('pending', {todo:true}); t('later', {skip:true});\n")
+        self.hx("verify", expected=2)
+        self.assertEqual(self.record()["commands"][0]["test_counts"]["todo"], 1)
+        self.write("index.html", "wrong page")
+        self.hx("verify", expected=1)
+        self.assertEqual(self.record()["functional"], "FAIL")
+
     def test_timeout_records_124_and_kills_command(self):
         self.register(dict(name="slow", kind="test", argv=[PYTHON, "-c", "import time; time.sleep(8)"], timeout=0.2))
         self.init()
@@ -384,6 +451,41 @@ class HxIntegration(unittest.TestCase):
         self.assertIn("AUDIT REVIEW", self.hx("audit", expected=2).stdout)
         self.hx("verify", expected=2)
         self.assertEqual(self.record()["status"], "INCOMPLETE")
+
+    def test_python_examples_and_real_directives_across_git_states(self):
+        self.init()
+        name = "tests/样例 字符串.py"
+        example = 'example = "test.skip(123)"\n'
+        self.write(name, example)
+        self.hx("audit", expected=0)
+        self.git("add", name)
+        self.hx("audit", expected=0)
+        self.write(name, example + "value = 2  # type: ignore\n")
+        self.assertIn(name, self.hx("audit", expected=2).stdout)
+        self.git("add", name)
+        self.hx("audit", expected=2)
+
+    def test_review_new_lines_in_full_python_context(self):
+        name = "tests/fixtures.py"
+        base = 'value = 2  # noqa\nexample = """\nbefore\n"""\n'
+        self.write(name, base)
+        self.init()
+        edited = base.replace("before", "test.skip('example')")
+        self.write(name, edited)
+        self.hx("audit", expected=0)
+        self.git("add", name)
+        self.hx("audit", expected=0)
+        self.write(name, edited + "suite.skip('actual')\n")
+        self.hx("audit", expected=2)
+
+    def test_python_example_does_not_hide_other_files(self):
+        self.init()
+        self.write("tests/example.py", "example = 'test.skip(1)'\n")
+        self.write("tests/next.js", "test.skip('not run', () => {});\n")
+        self.git("add", "tests")
+        result = self.hx("audit", expected=2)
+        self.assertIn("tests/next.js", result.stdout)
+        self.assertNotIn("tests/example.py", result.stdout)
 
     @unittest.skipUnless(shutil.which("node") and shutil.which("npm"), "现有 Node/npm 不可用，不安装依赖")
     def test_auto_node_workflow_runs_real_commands_without_install(self):
